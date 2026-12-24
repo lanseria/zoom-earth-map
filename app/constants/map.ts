@@ -11,17 +11,107 @@ const BASE_MAP_TYPES = {
 
 export type BaseMapType = typeof BASE_MAP_TYPES[keyof typeof BASE_MAP_TYPES]
 
-// 卫星配置：按经度非重叠划分，覆盖全球
-// goes-west (-180~-112.5) 与 goes-east (-135~0) 重叠 → -135 归 goes-east
-// mtg-zero (-45~45) 与 msg-iodc (22.5~90) 重叠 → 22.5 归 msg-iodc
-// msg-iodc (22.5~90) 与 himawari (67.5~180) 重叠 → 67.5 归 himawari
-export const SATELLITES = [
-  { id: 'goes-west', name: 'GOES-West', bounds: [-180, -60, -135, 60] as [number, number, number, number] },
-  { id: 'goes-east', name: 'GOES-East', bounds: [-135, -60, -22.5, 60] as [number, number, number, number] },
-  { id: 'mtg-zero', name: 'MTG', bounds: [-22.5, -60, 45, 60] as [number, number, number, number] },
-  { id: 'msg-iodc', name: 'MSG-IODC', bounds: [45, -60, 90, 60] as [number, number, number, number] },
-  { id: 'himawari', name: 'Himawari', bounds: [90, -60, 180, 60] as [number, number, number, number] },
+/** 与 zoom.earth 前端一致的卫星共同纬度范围（Web Mercator 高度 1/4 分界） */
+export const SATELLITE_LAT_LIMIT = 66.51326044311186
+/** 相邻卫星经度方向的重叠/羽化带宽（度），与 zoom.earth Jc 一致 */
+export const SATELLITE_OVERLAP_DEG = 5.625
+/** 卫星时间戳最大可匹配偏差（秒），超过则隐藏该卫星，与 zoom.earth 一致 */
+export const SATELLITE_MAX_TIME_DIFF_SEC = 4 * 3600
+
+export interface SatelliteFadeBand {
+  lonStart: number
+  lonEnd: number
+  alphaStart: number
+  alphaEnd: number
+}
+
+export interface SatelliteConfig {
+  id: string
+  name: string
+  /** [west, south, east, north]，与 zoom.earth 前端 il.* 完全一致 */
+  bounds: [number, number, number, number]
+  /** 若卫星跨日界线，回卷到负经度一侧的补充范围 */
+  wrapBounds?: [number, number, number, number]
+  /** 图层堆叠顺序：数值越大越靠上（复刻 zoom.earth 图层顺序） */
+  stack: number
+  /** zoom.earth geocolor 瓦片源支持的最大 zoom */
+  maxZoom: number
+  /** 经度方向 alpha 羽化带，用于相邻卫星重叠区交叉淡入淡出 */
+  fades: SatelliteFadeBand[]
+  /** 数据归属 */
+  attribution: string
+}
+
+// 卫星配置：完全对齐 zoom.earth geocolor 图层
+// 图层顺序（底→顶）：msg-iodc → mtg-zero → himawari → goes-east → goes-west
+// 相邻卫星在 5.625° 重叠带内通过 alpha 羽化交叉过渡，后者覆盖在前者之上
+export const SATELLITES: SatelliteConfig[] = [
+  {
+    id: 'goes-west',
+    name: 'GOES-West',
+    bounds: [-180, -SATELLITE_LAT_LIMIT, -129.375, SATELLITE_LAT_LIMIT],
+    stack: 40,
+    maxZoom: 7,
+    fades: [
+      // 与 himawari 回卷带 [-180,-174.375] 交叉
+      { lonStart: -180, lonEnd: -174.375, alphaStart: 0, alphaEnd: 1 },
+      // 与 goes-east 在 [-135,-129.375] 交叉
+      { lonStart: -135, lonEnd: -129.375, alphaStart: 1, alphaEnd: 0 },
+    ],
+    attribution: 'NOAA/NESDIS/STAR',
+  },
+  {
+    id: 'goes-east',
+    name: 'GOES-East',
+    bounds: [-135, -SATELLITE_LAT_LIMIT, -22.5, SATELLITE_LAT_LIMIT],
+    stack: 30,
+    maxZoom: 7,
+    fades: [
+      // 与 mtg-zero 在 [-28.125,-22.5] 交叉
+      { lonStart: -28.125, lonEnd: -22.5, alphaStart: 1, alphaEnd: 0 },
+    ],
+    attribution: 'NOAA/NESDIS/STAR',
+  },
+  {
+    id: 'mtg-zero',
+    name: 'MTG',
+    bounds: [-28.125, -SATELLITE_LAT_LIMIT, 39.375, SATELLITE_LAT_LIMIT],
+    stack: 10,
+    maxZoom: 7,
+    fades: [
+      // 与 msg-iodc 在 [33.75,39.375] 交叉
+      { lonStart: 33.75, lonEnd: 39.375, alphaStart: 1, alphaEnd: 0 },
+    ],
+    attribution: 'EUMETSAT',
+  },
+  {
+    id: 'msg-iodc',
+    name: 'MSG-IODC',
+    bounds: [33.75, -SATELLITE_LAT_LIMIT, 90, SATELLITE_LAT_LIMIT],
+    stack: 0,
+    maxZoom: 6,
+    fades: [],
+    attribution: 'EUMETSAT',
+  },
+  {
+    id: 'himawari',
+    name: 'Himawari',
+    // zoom.earth 原始范围为 84.375~185.625，跨日界线部分拆为回卷源
+    bounds: [84.375, -SATELLITE_LAT_LIMIT, 180, SATELLITE_LAT_LIMIT],
+    wrapBounds: [-180, -SATELLITE_LAT_LIMIT, -174.375, SATELLITE_LAT_LIMIT],
+    stack: 20,
+    maxZoom: 7,
+    fades: [
+      // 与 msg-iodc 在 [84.375,90] 交叉
+      { lonStart: 84.375, lonEnd: 90, alphaStart: 0, alphaEnd: 1 },
+    ],
+    attribution: 'JMA/NOAA',
+  },
 ]
+
+export const SATELLITE_BY_ID: Record<string, SatelliteConfig> = Object.fromEntries(
+  SATELLITES.map(sat => [sat.id, sat]),
+)
 
 export const MAP_STYLE_OPTIONS: { name: string, id: BaseMapType }[] = [
   { name: '天地图矢量', id: BASE_MAP_TYPES.VEC },

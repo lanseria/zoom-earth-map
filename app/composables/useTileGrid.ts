@@ -28,7 +28,11 @@ export function useTileGrid(getMap: MapGetter) {
   // NOTE: getSatelliteForLng 概念上也属于 satellite 系统，第二批拆 satellite 时
   // 可考虑挪到 ~/constants/map 与 SATELLITES 放在一起，届时改此处引用即可。
   function getSatelliteForLng(lng: number) {
-    return SATELLITES.find(sat => lng >= sat.bounds[0] && lng < sat.bounds[2])
+    // 与 zoom.earth 覆盖范围一致（含 himawari 跨日界线回卷）
+    return SATELLITES.find(sat =>
+      (lng >= sat.bounds[0] && lng < Math.min(180, sat.bounds[2]))
+      || (sat.wrapBounds && lng >= sat.wrapBounds[0] && lng < sat.wrapBounds[2]),
+    )
   }
 
   function tileGridUpdate() {

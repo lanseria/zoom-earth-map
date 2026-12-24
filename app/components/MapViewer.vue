@@ -7,8 +7,6 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&ur
 import { createMapStyle } from '~/constants/map'
 import 'maplibre-gl/dist/maplibre-gl.css'
 
-maplibregl.setWorkerUrl(maplibreWorkerUrl)
-
 const props = defineProps({
   selectedTimestamp: {
     type: Number,
@@ -24,6 +22,8 @@ const props = defineProps({
   },
 })
 
+maplibregl.setWorkerUrl(maplibreWorkerUrl)
+
 const timelineStore = useTimelineStore()
 const mapContainer = ref(null)
 let map: maplibregl.Map
@@ -37,11 +37,10 @@ const getMap = (): maplibregl.Map => map
 const { applyBaseMap } = useBaseMap(getMap)
 const { addBoundaries } = useBoundaries(getMap)
 const { addCityMarkers } = useCityMarkers(getMap, { cityDetailUrl })
-const { updateSatelliteLayer } = useSatelliteTiles(getMap, {
+const { updateSatelliteLayer, preloadSatelliteFrames } = useSatelliteTiles(getMap, {
   serverUrl: props.serverUrl,
-  animationStyle: props.animationStyle,
-  selectedTimestamp: () => props.selectedTimestamp,
 })
+const { addTerminator } = useTerminator(getMap)
 const { addChromaticSky } = useChromaticSky(getMap, { serverUrl: props.serverUrl, glowIndexApiUrl })
 const { addTemp } = useTempLayer(getMap, { serverUrl: props.serverUrl })
 const { addCloud } = useCloudLayer(getMap, { serverUrl: props.serverUrl })
@@ -65,8 +64,10 @@ onMounted(() => {
     style: createMapStyle({ mapTilerKey, tdtKey }),
     center: [120, 30],
     zoom: 5,
-    minZoom: 3,
-    maxZoom: 8,
+    // MapLibre 与 zoom.earth（OpenLayers 256px 瓦片）的 zoom 相差 1：
+    // zoom.earth min=3 / max=11 对应 MapLibre min=2 / max=10
+    minZoom: 2,
+    maxZoom: 10,
     attributionControl: false,
     hash: true,
   }))
@@ -77,6 +78,7 @@ onMounted(() => {
     // 调用时，这些函数内部会读取 store 的初始状态来设置可见性
     addBoundaries()
     addCityMarkers()
+    addTerminator()
     if (props.selectedTimestamp)
       updateSatelliteLayer(props.selectedTimestamp)
     addChromaticSky()
@@ -107,6 +109,7 @@ onUnmounted(() => {
 
 defineExpose({
   updateSatelliteLayer,
+  preloadSatelliteFrames,
   /** 供覆盖层 UI 组件访问地图实例（如云高测量的点击拾取） */
   getMapInstance: (): maplibregl.Map | undefined => map,
 })

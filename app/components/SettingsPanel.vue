@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AnimationDuration, AnimationSpeed, AnimationStyle, TimelineControlStyle } from '~/composables/timeline'
+import type { AnimationDuration, AnimationSpeed, AnimationStyle, TimelineControlStyle, TimeZoneMode } from '~/composables/timeline'
 import { useTimelineStore } from '~/composables/timeline'
 import { MAP_STYLE_OPTIONS } from '~/constants/map'
 
@@ -20,8 +20,13 @@ const durationOptions: { label: string, value: AnimationDuration }[] = [
 ]
 
 const styleOptions: { label: string, value: AnimationStyle, description: string }[] = [
-  { label: '快速', value: 'fast', description: '实时加载，可能会有卡顿' },
-  { label: '平滑', value: 'smooth', description: '预加载资源，播放流畅' },
+  { label: '快速', value: 'fast', description: '边播边加载瓦片，与 zoom.earth 时间动画一致' },
+  { label: '平滑', value: 'smooth', description: '播放前预加载当前视口瓦片，更连贯' },
+]
+
+const timeZoneOptions: { label: string, value: TimeZoneMode }[] = [
+  { label: '本地', value: 'local' },
+  { label: 'UTC', value: 'utc' },
 ]
 
 const controlStyleOptions: { label: string, value: TimelineControlStyle }[] = [
@@ -127,6 +132,20 @@ const projectionOptions: { label: string, value: MapProjection }[] = [
                 />
               </button>
             </div>
+            <!-- 显示晨昏线 -->
+            <div class="mt-3 flex items-center justify-between">
+              <label for="show-terminator" class="text-sm">显示晨昏线</label>
+              <button
+                class="p-1 rounded-full h-6 w-12 transition-colors duration-300"
+                :class="timelineStore.showTerminator ? 'bg-sky-600' : 'bg-gray-600'"
+                @click="timelineStore.showTerminator = !timelineStore.showTerminator"
+              >
+                <span
+                  class="rounded-full bg-white h-4 w-4 block shadow transform transition-transform duration-300"
+                  :class="{ 'translate-x-6': timelineStore.showTerminator }"
+                />
+              </button>
+            </div>
             <!-- 贴图网格 (调试) -->
             <div class="mt-3 flex items-center justify-between">
               <label for="show-tile-grid" class="text-sm">贴图网格</label>
@@ -147,6 +166,22 @@ const projectionOptions: { label: string, value: MapProjection }[] = [
             <h3 class="text-lg font-semibold mb-2 pb-1 border-b border-gray-500/50">
               动画
             </h3>
+            <!-- 时间显示时区 -->
+            <div class="mb-3 flex items-center justify-between">
+              <label for="time-zone" class="text-sm">时间显示</label>
+              <div class="p-0.5 rounded-md bg-dark-900/50 flex items-center">
+                <button
+                  v-for="opt in timeZoneOptions"
+                  :key="opt.value"
+                  class="text-sm px-3 py-1 rounded transition-colors duration-200"
+                  :class="{ 'bg-sky-600 text-white': timelineStore.timeZoneMode === opt.value, 'hover:bg-gray-600/50': timelineStore.timeZoneMode !== opt.value }"
+                  @click="timelineStore.timeZoneMode = opt.value"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
             <!-- 时间轴样式 -->
             <div class="mb-3 flex items-center justify-between">
               <label for="control-style" class="text-sm">控制样式</label>

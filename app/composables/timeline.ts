@@ -3,7 +3,7 @@
 import type MapViewer from '~/components/MapViewer.vue'
 import type { BaseMapType } from '~/constants/map'
 import { acceptHMRUpdate, defineStore } from 'pinia'
-import { MAP_STYLE_OPTIONS, SATELLITES } from '~/constants/map'
+import { MAP_STYLE_OPTIONS, SATELLITE_MAX_TIME_DIFF_SEC, SATELLITES } from '~/constants/map'
 import { isImportedSource } from '~/utils/stormImport'
 
 // --- 类型定义 ---
@@ -14,6 +14,7 @@ export type AnimationSpeed = 'slow' | 'medium' | 'fast'
 export type AnimationDuration = 3 | 6 | 12 | 24
 export type AnimationStyle = 'fast' | 'smooth'
 export type TimelineControlStyle = 'classic' | 'ruler'
+export type TimeZoneMode = 'local' | 'utc'
 
 export interface ChromaticSkyResource { date: string, event: string }
 
@@ -98,19 +99,25 @@ export function findClosestTimestamp(timestamps: number[], target: number): numb
 export const useTimelineStore = defineStore('timeline', () => {
   // --- STATE ---
   const timestamps = ref<number[]>([])
+  /** 每颗卫星各自可用的时间戳列表（来自 GIS 服务器 timestamps.json） */
+  const satelliteTimestamps = ref<Record<string, number[]>>({})
+  /** 每颗卫星实际可用最大瓦片 zoom（优先读取 downloader 写入的 meta.json，否则探测） */
+  const satelliteMaxZoom = ref<Record<string, number>>({})
   const currentTimestampIndex = ref(0)
   const isPlaying = ref(false)
   const animationSpeed = useLocalStorage<AnimationSpeed>('ze-animation-speed', 'medium') // 动画速度
-  const animationDuration = useLocalStorage<AnimationDuration>('ze-animation-duration', 6) // 动画回溯时长 (小时)
+  const animationDuration = useLocalStorage<AnimationDuration>('ze-animation-duration', 3) // 动画回溯时长 (小时)，默认 3h 与 zoom.earth 一致
   const loopPlayback = useLocalStorage<boolean>('ze-loop-playback', true) // 是否循环播放
   const animationStyle = useLocalStorage<AnimationStyle>('ze-animation-style', 'fast') // 动画风格
   const controlStyle = useLocalStorage<TimelineControlStyle>('ze-control-style', 'classic') // 时间轴控制样式
+  const timeZoneMode = useLocalStorage<TimeZoneMode>('ze-time-zone', 'local') // 时间显示时区：本地 / UTC
   // --- 地图投影状态，默认为平面 ---
   const mapProjection = useLocalStorage<MapProjection>('ze-map-projection', 'mercator')
   const activeBaseMap = useLocalStorage<BaseMapType>('ze-active-base-map', MAP_STYLE_OPTIONS[0]!.id)
   const showBoundaries = useLocalStorage<boolean>('ze-show-boundaries', true)
   const showCities = useLocalStorage<boolean>('ze-show-cities', true)
   const showTileGrid = useLocalStorage<boolean>('ze-show-tile-grid', false)
+  const showTerminator = useLocalStorage<boolean>('ze-show-terminator', true)
   // --- 卫星云图图层可见性 ---
   const showSatelliteCloud = useLocalStorage<boolean>('ze-show-satellite-cloud', true)
   const satelliteVisibility = useLocalStorage<Record<string, boolean>>('ze-satellite-visibility', () => {
@@ -167,7 +174,12 @@ export const useTimelineStore = defineStore('timeline', () => {
   const mapViewerInstance = ref<InstanceType<typeof MapViewer> | null>(null)
   const statusMessage = ref('正在加载时间戳...')
 
-  let playInterval: NodeJS.Timeout | null = null
+  let playRaf: number | null = null
+  let playHoldTimeout: ReturnType<typeof setTimeout> | null = null
+  let playStartMs = 0
+  let playEndMs = 0
+  let playTimeMs = 0
+  let playLastFrameTs = 0
 
   // --- GETTERS (COMPUTED) ---
   const selectedTimestamp = computed(() => {
@@ -176,19 +188,9 @@ export const useTimelineStore = defineStore('timeline', () => {
     return null
   })
 
-  // 根据速度设置返回具体的播放间隔(毫秒)
-  const playbackIntervalMs = computed(() => {
-    switch (animationSpeed.value) {
-      case 'slow': return 200
-      case 'medium': return 100
-      case 'fast': return 50
-    }
-  })
-
-  // 根据时长设置返回具体的回溯秒数
-  const playbackDurationSeconds = computed(() => {
-    return animationDuration.value * 60 * 60
-  })
+  const timeZoneOption = computed<Intl.DateTimeFormatOptions>(() =>
+    timeZoneMode.value === 'utc' ? { timeZone: 'UTC' } : {},
+  )
 
   const formattedDate = computed(() => {
     if (!selectedTimestamp.value)
@@ -197,6 +199,7 @@ export const useTimelineStore = defineStore('timeline', () => {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
+      ...timeZoneOption.value,
     })
   })
 
@@ -207,50 +210,112 @@ export const useTimelineStore = defineStore('timeline', () => {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
-      timeZone: 'Asia/Shanghai',
+      ...timeZoneOption.value,
     })
   })
+
+  const timeZoneLabel = computed(() => timeZoneMode.value === 'utc' ? 'UTC' : '本地')
 
   const isFirstTimestamp = computed(() => currentTimestampIndex.value === 0)
   const isLastTimestamp = computed(() => currentTimestampIndex.value === timestamps.value.length - 1)
 
-  /**
-   * 检查是否存在比当前日期更晚的时间戳
-   */
+  /** 按当前时区模式计算某时间戳所在自然日的起点（秒） */
+  function dayStartSeconds(ts: number): number {
+    const d = new Date(ts * 1000)
+    if (timeZoneMode.value === 'utc')
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000
+    return Math.floor(new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() / 1000)
+  }
+
+  function shiftDay(ts: number, deltaDays: number): number {
+    const d = new Date(ts * 1000)
+    if (timeZoneMode.value === 'utc')
+      d.setUTCDate(d.getUTCDate() + deltaDays)
+    else
+      d.setDate(d.getDate() + deltaDays)
+    return Math.floor(d.getTime() / 1000)
+  }
+
+  /** 检查是否存在比当前日期更晚的时间戳 */
   const hasNextDay = computed(() => {
     if (!selectedTimestamp.value || isLastTimestamp.value)
       return false
-    const currentDate = new Date(selectedTimestamp.value * 1000)
-    currentDate.setHours(23, 59, 59, 999) // 设置为当天的最后一毫秒
-    const endOfDayTimestamp = Math.floor(currentDate.getTime() / 1000)
-    // 检查时间戳数组中是否存在比当天结束时间更晚的时间戳
-    return timestamps.value.some(ts => ts > endOfDayTimestamp)
+    const currentDay = dayStartSeconds(selectedTimestamp.value)
+    return timestamps.value.some(ts => dayStartSeconds(ts) > currentDay)
   })
 
-  /**
-   * 检查是否存在比当前日期更早的时间戳
-   */
+  /** 检查是否存在比当前日期更早的时间戳 */
   const hasPrevDay = computed(() => {
     if (!selectedTimestamp.value || isFirstTimestamp.value)
       return false
-    const currentDate = new Date(selectedTimestamp.value * 1000)
-    currentDate.setHours(0, 0, 0, 0) // 设置为当天的第一毫秒
-    const startOfDayTimestamp = Math.floor(currentDate.getTime() / 1000)
-    // 检查时间戳数组中是否存在比当天开始时间更早的时间戳
-    return timestamps.value.some(ts => ts < startOfDayTimestamp)
+    const currentDay = dayStartSeconds(selectedTimestamp.value)
+    return timestamps.value.some(ts => dayStartSeconds(ts) < currentDay)
   })
 
   // --- ACTIONS ---
+  /** 探测某颗卫星在服务器上实际可用的最大瓦片 zoom（用于兼容旧数据/自定义下载配置） */
+  async function detectAvailableMaxZoom(satMaxZoom: number, satId: string, bounds: [number, number, number, number], latestTs: number, baseUrl: string): Promise<number> {
+    const minLon = Math.max(bounds[0], -180)
+    const maxLon = Math.min(bounds[2], 180)
+    const midLon = (minLon + maxLon) / 2
+    const lat = 10
+    const latRad = lat * Math.PI / 180
+    for (let z = satMaxZoom; z >= 3; z--) {
+      const n = 2 ** z
+      const col = Math.min(n - 1, Math.max(0, Math.floor((midLon + 180) / 360 * n)))
+      const row = Math.min(n - 1, Math.max(0, Math.floor((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n)))
+      try {
+        const res = await fetch(`${baseUrl}/zoom-earth-tiles/${satId}/${z}/${row}/${col}/${latestTs}.jpg`, { method: 'HEAD' })
+        const contentType = res.headers.get('content-type') || ''
+        const contentLength = Number(res.headers.get('content-length') || 0)
+        // 服务器对缺失瓦片也可能返回 200 + 小尺寸占位 PNG，需同时校验类型与大小
+        if (res.ok && contentType.includes('jpeg') && contentLength > 400)
+          return z
+      }
+      catch {
+        // 继续尝试更低 zoom
+      }
+    }
+    return 3
+  }
+
   async function fetchTimestamps() {
     const runtimeConfig = useRuntimeConfig()
-    const gisServerUrl = runtimeConfig.public.gisServerUrl
+    const gisServerUrl = (runtimeConfig.public.gisServerUrl as string) || ''
 
     try {
-      const response = await $fetch<number[]>(`${gisServerUrl}/zoom-earth-tiles/himawari/timestamps.json`).catch((e) => {
-        console.error('加载 Himawari 时间戳失败:', e); return []
-      })
+      // 每颗卫星独立获取时间戳与 meta.json（互不影响）
+      const entries = await Promise.all(SATELLITES.map(async (sat) => {
+        const [tsResult, metaResult] = await Promise.allSettled([
+          $fetch<number[]>(`${gisServerUrl}/zoom-earth-tiles/${sat.id}/timestamps.json`),
+          $fetch<{ max_zoom?: number | null }>(`${gisServerUrl}/zoom-earth-tiles/${sat.id}/meta.json`),
+        ])
+        let list: number[] = []
+        if (tsResult.status === 'fulfilled' && Array.isArray(tsResult.value))
+          list = Array.from(new Set(tsResult.value.filter(v => Number.isFinite(v)))).sort((a, b) => a - b)
+        let maxZoom = sat.maxZoom
+        if (metaResult.status === 'fulfilled' && metaResult.value && typeof metaResult.value.max_zoom === 'number' && metaResult.value.max_zoom > 0) {
+          maxZoom = Math.max(3, Math.min(sat.maxZoom, metaResult.value.max_zoom))
+        }
+        else if (list.length > 0) {
+          maxZoom = await detectAvailableMaxZoom(sat.maxZoom, sat.id, sat.bounds, list[list.length - 1]!, gisServerUrl)
+        }
+        return { id: sat.id, list, maxZoom }
+      }))
 
-      timestamps.value = response
+      const tsMap: Record<string, number[]> = {}
+      const maxZoomMap: Record<string, number> = {}
+      const union = new Set<number>()
+      for (const entry of entries) {
+        tsMap[entry.id] = entry.list
+        maxZoomMap[entry.id] = entry.maxZoom
+        for (const ts of entry.list)
+          union.add(ts)
+      }
+      satelliteTimestamps.value = tsMap
+      satelliteMaxZoom.value = maxZoomMap
+      timestamps.value = Array.from(union).sort((a, b) => a - b)
+
       if (timestamps.value.length > 0) {
         currentTimestampIndex.value = timestamps.value.length - 1
         statusMessage.value = ''
@@ -263,6 +328,38 @@ export const useTimelineStore = defineStore('timeline', () => {
       console.error(error)
       statusMessage.value = `加载失败：${error.message}。请确保 GIS 服务器正在运行并且允许跨域。`
     }
+  }
+
+  /** 某颗卫星在给定时间下应使用的最近时间戳；超出 4 小时容差或卫星无数据时返回 null */
+  function getSatelliteTimestampAt(satId: string, targetTs: number): number | null {
+    const list = satelliteTimestamps.value[satId]
+    if (!list || list.length === 0)
+      return null
+    let lo = 0
+    let hi = list.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (list[mid]! < targetTs)
+        lo = mid + 1
+      else
+        hi = mid
+    }
+    let best = list[lo]!
+    let minDiff = Math.abs(best - targetTs)
+    if (lo > 0) {
+      const prev = list[lo - 1]!
+      const diff = Math.abs(prev - targetTs)
+      if (diff < minDiff) {
+        minDiff = diff
+        best = prev
+      }
+    }
+    return minDiff > SATELLITE_MAX_TIME_DIFF_SEC ? null : best
+  }
+
+  function getSatelliteLatestTimestamp(satId: string): number | null {
+    const list = satelliteTimestamps.value[satId]
+    return list && list.length > 0 ? list[list.length - 1]! : null
   }
 
   async function fetchChromaticSkyManifest() {
@@ -463,17 +560,9 @@ export const useTimelineStore = defineStore('timeline', () => {
     if (!selectedTimestamp.value)
       return
 
-    const currentDate = new Date(selectedTimestamp.value * 1000)
-    const targetDate = new Date(currentDate)
-    targetDate.setDate(targetDate.getDate() + 1)
-    const targetTimestamp = Math.floor(targetDate.getTime() / 1000)
-
-    const timestampsOnNextDay = timestamps.value.filter((ts) => {
-      const d = new Date(ts * 1000)
-      return d.getFullYear() === targetDate.getFullYear()
-        && d.getMonth() === targetDate.getMonth()
-        && d.getDate() === targetDate.getDate()
-    })
+    const targetTimestamp = shiftDay(selectedTimestamp.value, 1)
+    const targetDay = dayStartSeconds(targetTimestamp)
+    const timestampsOnNextDay = timestamps.value.filter(ts => dayStartSeconds(ts) === targetDay)
 
     if (timestampsOnNextDay.length > 0) {
       const newIndex = findClosestTimestampIndex(targetTimestamp, timestampsOnNextDay)
@@ -489,17 +578,9 @@ export const useTimelineStore = defineStore('timeline', () => {
     if (!selectedTimestamp.value)
       return
 
-    const currentDate = new Date(selectedTimestamp.value * 1000)
-    const targetDate = new Date(currentDate)
-    targetDate.setDate(targetDate.getDate() - 1)
-    const targetTimestamp = Math.floor(targetDate.getTime() / 1000)
-
-    const timestampsOnPrevDay = timestamps.value.filter((ts) => {
-      const d = new Date(ts * 1000)
-      return d.getFullYear() === targetDate.getFullYear()
-        && d.getMonth() === targetDate.getMonth()
-        && d.getDate() === targetDate.getDate()
-    })
+    const targetTimestamp = shiftDay(selectedTimestamp.value, -1)
+    const targetDay = dayStartSeconds(targetTimestamp)
+    const timestampsOnPrevDay = timestamps.value.filter(ts => dayStartSeconds(ts) === targetDay)
 
     if (timestampsOnPrevDay.length > 0) {
       const newIndex = findClosestTimestampIndex(targetTimestamp, timestampsOnPrevDay)
@@ -523,75 +604,129 @@ export const useTimelineStore = defineStore('timeline', () => {
       currentTimestampIndex.value = timestamps.value.length - 1
   }
 
-  async function togglePlay() {
-    if (isPlaying.value) {
-      isPlaying.value = false
-      isPreloading.value = false
-      if (playInterval) {
-        clearInterval(playInterval)
-        playInterval = null
-      }
+  function clearPlaybackTimers() {
+    if (playRaf !== null) {
+      cancelAnimationFrame(playRaf)
+      playRaf = null
+    }
+    if (playHoldTimeout !== null) {
+      clearTimeout(playHoldTimeout)
+      playHoldTimeout = null
+    }
+  }
+
+  function setCurrentTimeMs(ms: number) {
+    const idx = findClosestTimestampIndex(Math.round(ms / 1000))
+    if (idx !== -1 && idx !== currentTimestampIndex.value)
+      currentTimestampIndex.value = idx
+  }
+
+  function stopPlayback() {
+    clearPlaybackTimers()
+    isPlaying.value = false
+    isPreloading.value = false
+    statusMessage.value = ''
+  }
+
+  /** 播放帧推进：与 zoom.earth 时间动画一致，按帧率自适应推进播放时间 */
+  function stepPlayback(now: number) {
+    if (!isPlaying.value)
+      return
+    const elapsed = Math.max(1, now - playLastFrameTs)
+    const fps = Math.min(120, Math.max(10, 1000 / elapsed))
+    playLastFrameTs = now
+    const speedFactor = animationSpeed.value === 'slow' ? 0.2 : animationSpeed.value === 'fast' ? 0.8 : 0.4
+    playTimeMs += (3600000 / fps) * speedFactor
+
+    if (playTimeMs < playEndMs) {
+      setCurrentTimeMs(playTimeMs)
+      playRaf = requestAnimationFrame(stepPlayback)
       return
     }
 
-    isPlaying.value = true
-    const baseTimestamp = selectedTimestamp.value
-    if (!baseTimestamp)
+    // 到达最新帧
+    playTimeMs = playEndMs
+    setCurrentTimeMs(playEndMs)
+    if (!loopPlayback.value) {
+      stopPlayback()
       return
-
-    const targetTimestamp = baseTimestamp - playbackDurationSeconds.value
-    const startIndex = findClosestTimestampIndex(targetTimestamp)
-    if (startIndex === -1)
-      return
-
-    const endIndex = timestamps.value.length - 1
-    const timestampsToPlay = timestamps.value.slice(startIndex, endIndex + 1)
-
-    const playLoop = () => {
+    }
+    // 与 zoom.earth 一致：在最新帧停留 1 秒后回到起点，再等待 250ms 重新开始
+    playHoldTimeout = setTimeout(() => {
       if (!isPlaying.value)
         return
-      currentTimestampIndex.value++
-      if (currentTimestampIndex.value > endIndex) {
-        if (loopPlayback.value) {
-          currentTimestampIndex.value = startIndex
-          playInterval = setTimeout(playLoop, 500)
-        }
-        else {
-          togglePlay()
-        }
-      }
-      else {
-        playInterval = setTimeout(playLoop, playbackIntervalMs.value)
-      }
-    }
-
-    if (animationStyle.value === 'smooth' && !isPreloading.value) {
-      isPreloading.value = true
-      statusMessage.value = '首次播放：正在逐帧缓存动画...'
-      for (let i = 0; i < timestampsToPlay.length; i++) {
-        if (!isPlaying.value) {
-          isPreloading.value = false
-          statusMessage.value = ''
+      playTimeMs = playStartMs
+      setCurrentTimeMs(playStartMs)
+      playHoldTimeout = setTimeout(() => {
+        if (!isPlaying.value)
           return
-        }
-        const ts = timestampsToPlay[i]!
-        currentTimestampIndex.value = startIndex + i
-        await mapViewerInstance.value?.updateSatelliteLayer(ts)
+        playLastFrameTs = performance.now()
+        playRaf = requestAnimationFrame(stepPlayback)
+      }, 250)
+    }, 1000)
+  }
+
+  async function startPlayback() {
+    if (!timestamps.value.length)
+      return
+    const latestMs = timestamps.value[timestamps.value.length - 1]! * 1000
+    const earliestMs = timestamps.value[0]! * 1000
+    const durationMs = animationDuration.value * 3600 * 1000
+    const currentMs = (selectedTimestamp.value ?? Math.floor(latestMs / 1000)) * 1000
+
+    // 与 zoom.earth 一致：在最新帧时从「最新 - 动画时长」开始；在历史时刻时从当前时刻继续播放
+    let startMs: number
+    if (currentMs >= latestMs - 1000)
+      startMs = Math.max(latestMs - durationMs, earliestMs)
+    else
+      startMs = Math.min(currentMs, latestMs)
+
+    playStartMs = startMs
+    playEndMs = latestMs
+    playTimeMs = startMs
+    playLastFrameTs = 0
+    isPlaying.value = true
+    setCurrentTimeMs(startMs)
+
+    if (animationStyle.value === 'smooth') {
+      isPreloading.value = true
+      statusMessage.value = '正在预加载动画瓦片...'
+      const startTs = Math.round(startMs / 1000)
+      const endTs = Math.round(latestMs / 1000)
+      const frames = timestamps.value.filter(ts => ts >= startTs && ts <= endTs)
+      try {
+        await mapViewerInstance.value?.preloadSatelliteFrames?.(frames, (done, total) => {
+          statusMessage.value = `正在预加载动画瓦片 (${done}/${total})...`
+        })
+      }
+      catch {
+        // 预加载失败时仍可继续实时播放
+      }
+      if (!isPlaying.value) {
+        isPreloading.value = false
+        statusMessage.value = ''
+        return
       }
       isPreloading.value = false
       statusMessage.value = ''
-      if (loopPlayback.value) {
-        currentTimestampIndex.value = startIndex
-        playInterval = setTimeout(playLoop, 500)
-      }
-      else {
-        togglePlay()
-      }
+      playHoldTimeout = setTimeout(() => {
+        if (!isPlaying.value)
+          return
+        playLastFrameTs = performance.now()
+        playRaf = requestAnimationFrame(stepPlayback)
+      }, 250)
     }
     else {
-      currentTimestampIndex.value = startIndex
-      playLoop()
+      playRaf = requestAnimationFrame(stepPlayback)
     }
+  }
+
+  async function togglePlay() {
+    if (isPlaying.value) {
+      stopPlayback()
+      return
+    }
+    await startPlayback()
   }
   // --- 切换地图投影的 Action ---
   function setMapProjection(projection: MapProjection) {
@@ -603,8 +738,9 @@ export const useTimelineStore = defineStore('timeline', () => {
   }
 
   function cleanup() {
-    if (playInterval)
-      clearInterval(playInterval)
+    clearPlaybackTimers()
+    isPlaying.value = false
+    isPreloading.value = false
   }
 
   function setMapViewerInstance(instance: InstanceType<typeof MapViewer> | null) {
@@ -614,6 +750,8 @@ export const useTimelineStore = defineStore('timeline', () => {
   return {
     // State
     timestamps,
+    satelliteTimestamps,
+    satelliteMaxZoom,
     currentTimestampIndex,
     isPlaying,
     statusMessage,
@@ -623,12 +761,14 @@ export const useTimelineStore = defineStore('timeline', () => {
     loopPlayback,
     animationStyle,
     controlStyle,
+    timeZoneMode,
     isPreloading,
     mapProjection,
     activeBaseMap,
     showBoundaries,
     showCities,
     showTileGrid,
+    showTerminator,
     showSatelliteCloud,
     satelliteVisibility,
     chromaticSkyManifest,
@@ -662,6 +802,7 @@ export const useTimelineStore = defineStore('timeline', () => {
     selectedTimestamp,
     formattedDate,
     formattedTime,
+    timeZoneLabel,
     isFirstTimestamp,
     isLastTimestamp,
     hasNextDay,
@@ -674,11 +815,14 @@ export const useTimelineStore = defineStore('timeline', () => {
     prevDay,
     goToLatest,
     togglePlay,
+    stopPlayback,
     cleanup,
     setMapViewerInstance,
     setMapProjection,
     setActiveBaseMap,
     findClosestTimestampIndex,
+    getSatelliteTimestampAt,
+    getSatelliteLatestTimestamp,
     fetchChromaticSkyManifest,
     setChromaticSkySelection,
     fetchWindManifests: windManifest.fetch,

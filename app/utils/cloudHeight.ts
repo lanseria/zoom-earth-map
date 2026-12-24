@@ -35,7 +35,7 @@ export const HIMAWARI8 = {
   /** 可见光彩色合成影像的保守地面分辨率（米） */
   sensorResolutionM: 1000,
   /** 有效覆盖范围 [west, south, east, north] */
-  bounds: [90, -60, 180, 60] as [number, number, number, number],
+  bounds: [84.375, -66.51326044311186, 180, 66.51326044311186] as [number, number, number, number],
 }
 
 // --- 基础数学 ---

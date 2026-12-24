@@ -190,7 +190,7 @@ export function useCityMarkers(getMap: MapGetter, ctx: { cityDetailUrl: string }
           hoveredStateId = null
         }
       }
-      map.on('mouseleave', onLeave)
+      map.on('mouseleave' as any, onLeave)
 
       // 点击事件：跳转链接
       onCityClick = (e: any) => {
@@ -237,7 +237,7 @@ export function useCityMarkers(getMap: MapGetter, ctx: { cityDetailUrl: string }
     if (onMove)
       map.off('mousemove', onMove)
     if (onLeave)
-      map.off('mouseleave', onLeave)
+      map.off('mouseleave' as any, onLeave)
     if (onCityClick)
       map.off('click', interactionLayers, onCityClick)
   })

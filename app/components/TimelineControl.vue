@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useTimelineStore } from '~/composables/timeline'
 
 const timelineStore = useTimelineStore()
@@ -22,11 +22,21 @@ watch(() => timelineStore.selectedTimestamp, (newTs) => {
 let startX = 0
 let startVirtualTime = 0
 
-// 刻度计算
+function tickParts(d: Date) {
+  const utc = timelineStore.timeZoneMode === 'utc'
+  return {
+    month: utc ? d.getUTCMonth() + 1 : d.getMonth() + 1,
+    day: utc ? d.getUTCDate() : d.getDate(),
+    hours: utc ? d.getUTCHours() : d.getHours(),
+    minutes: utc ? d.getUTCMinutes() : d.getMinutes(),
+  }
+}
 
 function onPointerDown(e: PointerEvent) {
   if (!timelineStore.timestamps.length)
     return
+  if (timelineStore.isPlaying)
+    timelineStore.stopPlayback()
   isDragging.value = true
   startX = e.clientX
   startVirtualTime = virtualTime.value
@@ -74,6 +84,8 @@ let wheelTimer: ReturnType<typeof setTimeout> | null = null
 function onWheel(e: WheelEvent) {
   if (!timelineStore.timestamps.length)
     return
+  if (timelineStore.isPlaying)
+    timelineStore.stopPlayback()
   isWheeling.value = true
 
   // 优先使用水平滚动差值，如果不支持水平则使用垂直滚动差值
@@ -122,19 +134,41 @@ const ticks = computed(() => {
 
   const res = []
   for (let t = firstTick; t <= lastTick; t += 600) {
-    const d = new Date(t * 1000)
-    const isDay = d.getHours() === 0 && d.getMinutes() === 0
-    const isHour = d.getMinutes() === 0
+    const parts = tickParts(new Date(t * 1000))
+    const isDay = parts.hours === 0 && parts.minutes === 0
+    const isHour = parts.minutes === 0
     const x = (t - virtualTime.value) * PX_PER_SECOND
 
     res.push({
       time: t,
       x,
       type: isDay ? 'day' : (isHour ? 'hour' : 'minute'),
-      label: isDay ? `${d.getMonth() + 1}/${d.getDate()}` : (isHour ? `${d.getHours().toString().padStart(2, '0')}:00` : ''),
+      label: isDay ? `${parts.month}/${parts.day}` : (isHour ? `${parts.hours.toString().padStart(2, '0')}:00` : ''),
     })
   }
   return res
+})
+
+// 空格键播放/暂停（与 zoom.earth 一致）
+function onKeydown(e: KeyboardEvent) {
+  if (e.code !== 'Space' || e.repeat)
+    return
+  const target = e.target as HTMLElement | null
+  if (target && /^(?:INPUT|TEXTAREA|SELECT|BUTTON)$/.test(target.tagName))
+    return
+  e.preventDefault()
+  if (!timelineStore.timestamps.length)
+    return
+  if (timelineStore.isFirstTimestamp && timelineStore.isLastTimestamp)
+    return
+  timelineStore.togglePlay()
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  if (wheelTimer)
+    clearTimeout(wheelTimer)
 })
 </script>
 
@@ -146,6 +180,7 @@ const ticks = computed(() => {
     <button
       class="icon-btn !text-3xl"
       :disabled="timelineStore.isFirstTimestamp && timelineStore.isLastTimestamp"
+      :title="timelineStore.isPlaying ? '暂停动画（空格）' : '播放动画（空格）'"
       @click="timelineStore.togglePlay"
     >
       <div :class="timelineStore.isPlaying ? 'i-carbon-pause-filled' : 'i-carbon-play-filled-alt'" />
@@ -156,7 +191,7 @@ const ticks = computed(() => {
       <!-- 经典日期和时间选择器 -->
       <div class="text-center flex gap-4 items-center">
         <!-- 日期调整 -->
-        <div class="flex flex-col w-32 items-center">
+        <div class="flex flex-col w-36 items-center">
           <button class="icon-btn" :disabled="timelineStore.isPlaying || !timelineStore.hasNextDay" title="后一天" @click="timelineStore.nextDay">
             <div i-carbon-chevron-up />
           </button>
@@ -168,12 +203,13 @@ const ticks = computed(() => {
           </button>
         </div>
         <!-- 时间调整 -->
-        <div class="flex flex-col w-20 items-center">
+        <div class="flex flex-col w-24 items-center">
           <button class="icon-btn" :disabled="timelineStore.isPlaying || timelineStore.isLastTimestamp" title="下一个时间点" @click="timelineStore.nextTimestamp">
             <div i-carbon-chevron-up />
           </button>
-          <div class="text-xl font-mono tabular-nums">
-            {{ timelineStore.formattedTime }}
+          <div class="text-xl font-mono flex gap-1 items-baseline tabular-nums">
+            <span>{{ timelineStore.formattedTime }}</span>
+            <span v-if="timelineStore.timeZoneMode === 'utc'" class="text-[10px] text-gray-400">UTC</span>
           </div>
           <button class="icon-btn" :disabled="timelineStore.isPlaying || timelineStore.isFirstTimestamp" title="上一个时间点" @click="timelineStore.prevTimestamp">
             <div i-carbon-chevron-down />
@@ -185,8 +221,9 @@ const ticks = computed(() => {
       <!-- 刻度尺时间选择器 -->
       <div class="flex flex-col w-56 items-center">
         <!-- 当前时间显示 -->
-        <div class="text-sm text-sky-400 font-bold font-mono mb-1 tabular-nums">
-          {{ timelineStore.formattedDate }} {{ timelineStore.formattedTime }}
+        <div class="text-sm text-sky-400 font-bold font-mono mb-1 flex gap-1.5 items-center tabular-nums">
+          <span>{{ timelineStore.formattedDate }} {{ timelineStore.formattedTime }}</span>
+          <span v-if="timelineStore.timeZoneMode === 'utc'" class="text-[10px] text-gray-400 font-normal">UTC</span>
         </div>
         <!-- Ruler 区域 -->
         <div
@@ -224,6 +261,12 @@ const ticks = computed(() => {
         </div>
       </div>
     </template>
+
+    <!-- 最新状态 -->
+    <span
+      v-if="timelineStore.isLastTimestamp && !timelineStore.isPlaying"
+      class="text-[11px] text-emerald-300 px-1.5 py-0.5 rounded bg-emerald-600/30 whitespace-nowrap"
+    >最新</span>
 
     <!-- 跳转到最新时间点按钮 -->
     <button

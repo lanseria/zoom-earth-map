@@ -41,6 +41,7 @@ onUnmounted(() => {
     <div v-if="timelineStore.timestamps.length > 0" class="pointer-events-none inset-0 absolute z-10">
       <MapHeader />
       <TimelineControl />
+      <MapAttribution />
       <SettingsPanel />
       <SatelliteLayerPanel />
       <ChromaticSkyPanel />
